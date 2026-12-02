@@ -136,8 +136,9 @@ def _prepare(api_factory, launch, progress, cancel, gui_timeout, vm_timeout, nee
     """Make GNS3 ready. Returns a record of what was found and done.
 
     launch: True to start GNS3 when it is not running; False to only report.
-    needs_vm: whether the selected projects have GNS3 VM nodes. If so and the VM
-    does not connect within vm_timeout, the run stops with a restart instruction.
+    needs_vm: whether the selected projects have GNS3 VM nodes, or None to
+    leave readiness checks to the caller. If True and the enabled VM does not
+    connect within vm_timeout, the run stops with a restart instruction.
     """
     progress = progress or (lambda message: None)
     if window_titles is None:
@@ -204,10 +205,10 @@ def _prepare(api_factory, launch, progress, cancel, gui_timeout, vm_timeout, nee
     record['controller'] = 'ready'
     enabled, connected = vm_status(api)
     record['gns3_vm'] = {'enabled': enabled, 'connected': connected}
-    if not needs_vm:
+    if needs_vm is False:
         if not connected:
             progress('Preflight: 선택한 프로젝트는 GNS3 VM 장비가 없어 VM 연결을 기다리지 않고 계속 진행합니다.')
-    elif enabled and not connected:
+    elif needs_vm and enabled and not connected:
         # Short on purpose: a VM that GNS3 did not start is restarted by the user.
         if vm_timeout is None:
             vm_timeout = 90 if record['launched'] else 60

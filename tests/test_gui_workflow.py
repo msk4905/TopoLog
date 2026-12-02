@@ -62,7 +62,8 @@ class GuiTests(unittest.TestCase):
         self.ui['actions']['tools'].invoke()
         self.window.update()
         top = next(w for w in self.window.winfo_children() if hasattr(w, '_topolog_tools'))
-        self.assertEqual(set(top._topolog_tools), {'edit', 'scan', 'reassess', 'regenerate', 'share', 'logs', 'feedback'})
+        self.assertEqual(set(top._topolog_tools), {'edit', 'scan', 'compare', 'resume', 'reassess', 'retake_saved',
+                                                  'regenerate', 'share', 'logs', 'feedback'})
         top.destroy()
 
     def test_progress_shows_the_project_step_and_what_each_device_is_doing(self):
@@ -120,6 +121,65 @@ class GuiTests(unittest.TestCase):
             with patch('topolog.gui.webbrowser.open') as browser:
                 self.ui['result'].invoke()
                 browser.assert_called_once_with((result/'index.html').resolve().as_uri())
+
+    def test_saved_picture_retry_uses_selected_projects_without_collecting_again(self):
+        from test_v015_outputs import fake_capture
+
+        folder = self.root / 'previous'
+        api = FakeAPI()
+        with patch('topolog.reach.run', return_value={}):
+            Runner(api, folder, collector=collected, settle_seconds=0, capture=True, annotate=False).run(self.labs)
+        summaries = list(R(folder).rglob('collection.json'))
+        previous = {path: path.read_bytes() for path in summaries}
+        self.assertTrue(previous)
+        moved = self.labs.rename(self.root / 'moved-labs')
+        source = moved / 'routing.gns3'
+        original = source.read_bytes()
+        self.assertIsNone(self.ui['state']['result'])
+        self.ask_retake.return_value = True
+
+        with patch('topolog.gui.filedialog.askdirectory', side_effect=[str(R(folder)), str(moved)]) as choose, \
+             patch('topolog.gui.connect', return_value=api), \
+             patch('topolog.gui.Runner') as collection_runner, \
+             patch('topolog.topology.capture_native', side_effect=fake_capture) as capture:
+            self.ui['actions']['tools'].invoke()
+            self.window.update()
+            tools = next(w for w in self.window.winfo_children() if hasattr(w, '_topolog_tools'))
+            tools._topolog_tools['retake_saved'].invoke()
+            self.finish_worker()
+
+        self.assertEqual(choose.call_count, 2)
+        collection_runner.assert_not_called()
+        capture.assert_called_once()
+        self.assertEqual(self.ui['state']['result'], folder)
+        self.assertEqual(Path(self.ui['state']['run_root']), moved)
+        self.assertEqual(source.read_bytes(), original)
+        self.assertEqual({path: path.read_bytes() for path in summaries}, previous)
+        report = json.loads((R(folder) / 'summary.json').read_text(encoding='utf-8'))
+        self.assertEqual(report['photo_retry']['captured'], 1)
+        self.assertTrue((R(folder) / 'routing/capture/gns3-topology.png').is_file())
+        self.assertTrue(folder.with_suffix('.zip').is_file())
+        self.browser.assert_called_once_with((folder / 'index.html').as_uri())
+
+    def test_saved_picture_retry_skips_runs_with_capture_disabled(self):
+        folder = self.root / 'capture-disabled'
+        with patch('topolog.reach.run', return_value={}):
+            Runner(FakeAPI(), folder, collector=collected, settle_seconds=0, capture=False).run(self.labs)
+        summary = R(folder) / 'summary.json'
+        report = json.loads(summary.read_text(encoding='utf-8'))
+        # v1.2.2 did not record the retryable flag when capture was disabled.
+        report['projects'][0]['topology_images']['native'].pop('retryable')
+        _engine.save(summary, report)
+        previous = summary.read_bytes()
+        with patch('topolog.gui.filedialog.askdirectory', return_value=str(folder)) as choose, \
+             patch('topolog.gui.connect') as connect:
+            self.ui['actions']['retake_saved'].invoke()
+
+        choose.assert_called_once()
+        connect.assert_not_called()
+        self.ask_retake.assert_not_called()
+        self.assertIn('다시 저장할 GNS3 사진이 없습니다', self.finished_popup.call_args.args[1])
+        self.assertEqual(summary.read_bytes(), previous)
 
     def test_password_request_is_masked_and_not_saved(self):
         def collector(*args,**kwargs):

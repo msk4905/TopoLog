@@ -4,6 +4,7 @@ from pathlib import Path
 import re
 
 KST=timezone(timedelta(hours=9))
+COMPARISON_KIND = '결과비교'
 
 def report_files(report):
     value=report.get('started_at','')
@@ -28,4 +29,5 @@ def new_output(parent,kind='수집결과'):
     return candidate
 
 def result_folders(parent):
-    return [p for p in Path(parent).iterdir() if p.is_dir() and p.name.startswith(('batch_','TopoLog_'))]
+    return [p for p in Path(parent).iterdir() if p.is_dir() and p.name.startswith(('batch_','TopoLog_'))
+            and not p.name.startswith('TopoLog_' + COMPARISON_KIND + '_')]

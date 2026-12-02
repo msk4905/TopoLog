@@ -5,6 +5,7 @@ import re
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 import zipfile
 from unittest.mock import patch
@@ -21,6 +22,37 @@ from test_v015_outputs import fake_capture  # noqa: E402
 
 def links(html):
     return [unquote(m) for m in re.findall(r'(?:href|src)="\./([^"#]+)"', html)]
+
+
+class ResultSaveTests(unittest.TestCase):
+    def test_failed_serialization_keeps_previous_summary(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'summary.json'
+            _engine.save(path, {'stage': '수집'})
+            previous = path.read_bytes()
+
+            with self.assertRaises(TypeError):
+                _engine.save(path, {'stage': '재저장', 'invalid': object()})
+
+            self.assertEqual(path.read_bytes(), previous)
+            self.assertEqual(list(path.parent.iterdir()), [path])
+
+    def test_failed_replace_keeps_previous_project_result(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'result.json'
+            _engine.save(path, {'status': 'completed'})
+
+            def fail_replace(temporary, target):
+                self.assertEqual(temporary.parent, target.parent)
+                self.assertEqual(json.loads(temporary.read_text(encoding='utf-8')), {'status': 'captured'})
+                self.assertEqual(json.loads(target.read_text(encoding='utf-8')), {'status': 'completed'})
+                raise PermissionError('fixture replacement failure')
+
+            with patch('topolog.engine.os.replace', side_effect=fail_replace), self.assertRaises(PermissionError):
+                _engine.save(path, {'status': 'captured'})
+
+            self.assertEqual(json.loads(path.read_text(encoding='utf-8')), {'status': 'completed'})
+            self.assertEqual(list(path.parent.iterdir()), [path])
 
 
 class PictureRetryTests(unittest.TestCase):
@@ -72,6 +104,78 @@ class PictureRetryTests(unittest.TestCase):
         html = (self.root / 'out' / 'index.html').read_text(encoding='utf-8')
         self.assertIn('수집이 끝난 뒤 다시 저장했습니다', html)
         self.assertTrue(any(f.startswith('토폴로지_사진/GNS3_실제_사진/') for f in links(html)))
+
+    def test_vm_picture_waits_for_compute_before_starting_nodes(self):
+        source = self.labs / 'routing.gns3'
+        project_data = json.loads(source.read_text(encoding='utf-8'))
+        project_data['topology']['nodes'][0]['compute_id'] = 'vm'
+        source.write_text(json.dumps(project_data), encoding='utf-8')
+        _, _, api = self.run_with([{}], retake=False)
+        call = api.call
+        checks = []
+        cancel = threading.Event()
+
+        def api_with_delayed_vm(path, method='GET', body=None):
+            if path == '/v2/computes':
+                connected = bool(checks)
+                checks.append(connected)
+                return [{'compute_id': 'vm', 'connected': connected}]
+            if path.endswith('/start'):
+                self.assertEqual(checks, [False, True])
+            return call(path, method, body)
+
+        with patch.object(api, 'call', side_effect=api_with_delayed_vm), \
+             patch.object(cancel, 'wait', return_value=False) as wait, \
+             patch('topolog.topology.capture_native', side_effect=fake_capture):
+            report = _engine.retake_pictures(api, self.root / 'out', self.labs, cancel=cancel)
+
+        wait.assert_called_once()
+        self.assertEqual(report['photo_retry']['captured'], 1)
+        self.assertEqual(api.states[M], 'stopped')
+
+    def test_local_picture_does_not_wait_for_disconnected_vm(self):
+        _, _, api = self.run_with([{}], retake=False)
+        call = api.call
+
+        def api_with_local_only(path, method='GET', body=None):
+            if path == '/v2/computes':
+                return [{'compute_id': 'local', 'connected': True}, {'compute_id': 'vm', 'connected': False}]
+            return call(path, method, body)
+
+        cancel = threading.Event()
+        with patch.object(api, 'call', side_effect=api_with_local_only), \
+             patch.object(cancel, 'wait') as wait, \
+             patch('topolog.topology.capture_native', side_effect=fake_capture):
+            report = _engine.retake_pictures(api, self.root / 'out', self.labs, cancel=cancel)
+
+        wait.assert_not_called()
+        self.assertEqual(report['photo_retry']['captured'], 1)
+
+    def test_saved_picture_retry_skips_a_changed_source_project(self):
+        _, _, api = self.run_with([{}], retake=False)
+        source = self.labs / 'routing.gns3'
+        source.write_bytes(source.read_bytes() + b'\n')
+        api.calls.clear()
+        with patch('topolog.topology.capture_native') as capture:
+            result = _engine.retake_pictures(api, self.root / 'out', self.labs)
+        native = result['projects'][0]['topology_images']['native']
+        self.assertEqual(native['retry']['status'], 'skipped')
+        self.assertEqual(api.calls, [])
+        capture.assert_not_called()
+
+    def test_saved_picture_retry_rejects_public_review_copy(self):
+        _, _, api = self.run_with([{}], retake=False)
+        result = self.root / 'out'
+        summary = records(result) / 'summary.json'
+        report = json.loads(summary.read_text(encoding='utf-8'))
+        report['sharing'] = {'status': 'manual_review_required'}
+        _engine.save(summary, report)
+        api.calls.clear()
+
+        with self.assertRaisesRegex(ValueError, '공개 검토용 사본'):
+            _engine.retake_pictures(api, result, self.labs)
+
+        self.assertEqual(api.calls, [])
 
     def test_second_failure_stays_a_failure(self):
         report, attempts, _ = self.run_with([{}, {}])

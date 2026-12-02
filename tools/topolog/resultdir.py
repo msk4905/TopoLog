@@ -32,6 +32,21 @@ def is_result(folder):
     return summary_file(folder).is_file()
 
 
+def read_summary(folder):
+    """Read a batch summary safely from either the result or its records folder."""
+    import json
+    from .security import linked, safe_path
+    folder = top(Path(folder).absolute())
+    if linked(folder):
+        raise ValueError('링크로 연결된 결과 폴더는 사용할 수 없습니다.')
+    summary = safe_path(folder, summary_file(folder).relative_to(folder).as_posix())
+    report = json.loads(summary.read_text(encoding='utf-8-sig'))
+    if (not isinstance(report, dict) or report.get('schema') != 'topolog-batch-v2'
+            or not isinstance(report.get('projects'), list)):
+        raise ValueError('TopoLog 일괄 수집 결과 폴더를 선택하세요.')
+    return folder, report
+
+
 def prefix(report):
     """Path prefix, relative to the top of the result folder, for files under the records folder."""
     name = (report or {}).get('records_dir')

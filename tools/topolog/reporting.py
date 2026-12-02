@@ -190,7 +190,12 @@ def render(report, files):
     out.append('<nav class="downloads">'+''.join(link(p,l,True) for p,l in entries+[(record,'Markdown 수집 기록'),(inner+'summary.json','전체 결과 JSON'),('ai_prompt.md','AI 편집 프롬프트'),(inner+'manifest.json','파일 무결성 목록')])+'</nav>')
     from .findings import collection_rows as rows
     findings=rows(report)
-    if report.get('selection',{}).get('project_ids') is not None:out.append('<p class="note">선택 범위의 새 수집 결과입니다. 선택한 프로젝트의 자료를 정리했습니다.</p>')
+    selection = report.get('selection') or {}
+    if selection.get('mode') == 'resumed_project_collection':
+        previous = PurePosixPath(str(selection.get('resume_source') or '').replace('\\', '/')).name
+        out.append('<p class="note">중단된 수집을 이어서 실행한 결과입니다. 이전 결과 폴더: ' + esc(previous) + '</p>')
+    elif selection.get('project_ids') is not None:
+        out.append('<p class="note">선택 범위의 새 수집 결과입니다. 선택한 프로젝트의 자료를 정리했습니다.</p>')
     if findings:
         out.append('<h2>수집 메모</h2><div class="panel scroll"><table><tr><th>프로젝트</th><th>장비</th><th>구분</th><th>대상</th><th>확인할 내용</th><th>근거 파일</th></tr>')
         for row in findings:out.append('<tr>'+''.join('<td>'+esc(v)+'</td>' for v in row)+'</tr>')

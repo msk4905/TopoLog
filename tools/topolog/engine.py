@@ -4,9 +4,11 @@ import threading
 from contextlib import closing
 import ipaddress
 import json
+import os
 import re
 from pathlib import Path
 import time
+import tempfile
 import shutil
 import uuid
 from urllib.error import HTTPError
@@ -64,8 +66,18 @@ def guid(value):
 
 
 def save(path, data):
+    """Preserve the previous JSON until its replacement has been fully written."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')
+    temporary = None
+    try:
+        with tempfile.NamedTemporaryFile(mode='w', encoding='utf-8', dir=path.parent,
+                                         prefix='.topolog-', suffix='.tmp', delete=False) as stream:
+            temporary = Path(stream.name)
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+        os.replace(temporary, path)
+    finally:
+        if temporary is not None:
+            temporary.unlink(missing_ok=True)
 
 
 def error_detail(exc):
@@ -697,7 +709,7 @@ SERVER_CHECK_INTERVAL = 1.0
 
 
 class Runner:
-    def __init__(self, api, output, rules=None, collector=collect_node, settle_seconds=10, ready_timeout=120, cancel=None, progress=None, compute_timeout=300, enable=True, enable_password=None, password_provider=None, capture=False, reachability=True, console_factory=Console, project_ids=None, retry_source=None, progress_state=None, console_workers=3, detail_scope='representative', pause=None, annotate=True, retry_photos=False):
+    def __init__(self, api, output, rules=None, collector=collect_node, settle_seconds=10, ready_timeout=120, cancel=None, progress=None, compute_timeout=300, enable=True, enable_password=None, password_provider=None, capture=False, reachability=True, console_factory=Console, project_ids=None, retry_source=None, progress_state=None, console_workers=3, detail_scope='representative', pause=None, annotate=True, retry_photos=False, resume_source=None):
         self.api, self.output = api, Path(output)
         self.rules, self.collector = rules or {}, collector
         self.settle_seconds, self.ready_timeout = settle_seconds, ready_timeout
@@ -716,6 +728,7 @@ class Runner:
         # Passwords typed during this run stay in memory only and are tried on later devices.
         self.known_passwords=[]
         self.project_ids,self.retry_source=project_ids,retry_source
+        self.resume_source = resume_source
         self.progress_state=progress_state or (lambda event:None)
         from .report_options import normalize
         self.detail_scope=normalize(detail_scope)
@@ -757,37 +770,53 @@ class Runner:
             job.join(.2)
         return job.result or {'status': 'unavailable', 'reason': 'GNS3 사진 저장 결과가 없습니다.'}
 
-    def _retry_pictures(self, root, entries, data, report):
+    def _wait_project_computes(self, source):
+        required = {node.get('compute_id') or 'local' for node in source.get('topology', {}).get('nodes', [])}
+        if required:
+            wait_computes(self.api, required, self.compute_timeout, self.cancel, self.progress)
+
+    def _retry_pictures(self, root, entries, data, report, *, saved=False):
         """Open each project whose GNS3 picture failed again and save the picture once more.
 
         The devices this run had started are started again for the picture (GNS3 shows
         their state), then stopped; a project this run opened is closed again. The first
         attempt's record stays in capture-<n> and in the picture entry.
         """
+        from .resultdir import project_dir
+        from .security import safe_path
         targets = failed_pictures({'projects': entries})
         if not targets:
             return
         summary = report['photo_retry'] = {'when': self.retry_when, 'projects': len(targets), 'captured': 0}
         for index, entry in enumerate(targets):
             self.safe_point('사진 다시 저장 전')
-            pid, folder = api_id(entry), data / entry['folder']
+            pid, folder = api_id(entry), data / project_dir(entry)
             prefix = '/v2/projects/' + pid
             first = entry['topology_images']['native']
-            attempt = ((first.get('retry') or {}).get('attempt') or 1) + 1
+            previous_attempt = (first.get('retry') or {}).get('attempt')
+            attempt = previous_attempt + 1 if isinstance(previous_attempt, int) and previous_attempt > 0 else 2
             self.progress_state({'fraction': .95, 'stage': 'GNS3 사진 다시 저장 {}/{} · {}'.format(index + 1, len(targets), entry['name']),
                                  'project_id': entry['project_id'], 'task': CAPTURE_NOTICE})
             self.progress('저장하지 못한 GNS3 사진을 다시 저장합니다: ' + entry['name'])
             opened, started = False, []
             outcome = None
             try:
-                source = (root / entry['file'])
-                if not source.is_file() or hashlib.sha256(source.read_bytes()).hexdigest() != entry.get('source_sha256'):
+                source = safe_path(root, entry['file'])
+                content = source.read_bytes() if source.is_file() else None
+                if content is None or hashlib.sha256(content).hexdigest() != entry.get('source_sha256'):
                     outcome = {**first, 'retry': {'attempt': attempt, 'status': 'skipped',
                                                   'reason': '수집한 뒤 프로젝트 파일이 바뀌거나 없어져 다시 저장하지 않았습니다.'}}
                     continue
-                if (entry.get('gns3_copy') or {}).get('removed'):
-                    # The run's temporary copy is gone; a new one is made for the picture.
-                    real = entry.get('source_project_id') or entry['project_id']
+                definition = json.loads(content.decode('utf-8-sig'))
+                real = guid(entry.get('source_project_id') or entry['project_id'])
+                if source.suffix.lower() != '.gns3' or guid(definition['project_id']) != real:
+                    raise ValueError('기록과 GNS3 원본 프로젝트 ID가 일치하지 않습니다.')
+                copy = entry.get('gns3_copy')
+                if saved and copy and not copy.get('removed'):
+                    raise ValueError('이전 임시 프로젝트가 정리되지 않았습니다. GNS3에서 해당 프로젝트 상태를 확인하세요.')
+                self._wait_project_computes(definition)
+                if (copy and copy.get('removed')) or (not copy and entry.get('source_project_id')):
+                    # An archived copy path belongs to the original run, so use a fresh copy.
                     other = next((p for p in self.api.call('/v2/projects') if p['project_id'] == real), None)
                     self._use_copy(entry, root, other)
                     pid, prefix = api_id(entry), '/v2/projects/' + api_id(entry)
@@ -815,8 +844,9 @@ class Runner:
                 capture = folder / 'capture'
                 if capture.exists():
                     earlier = folder / 'capture-{}'.format(attempt - 1)
-                    if earlier.exists():
-                        shutil.rmtree(earlier)
+                    while earlier.exists():
+                        attempt += 1
+                        earlier = folder / 'capture-{}'.format(attempt - 1)
                     capture.rename(earlier)
                 outcome = self._finish_capture(self._start_capture(entry, root, folder))
                 outcome['retry'] = {'attempt': attempt, 'when': self.retry_when, 'first_reason': first.get('reason', ''),
@@ -997,14 +1027,17 @@ class Runner:
         if self.project_ids is not None:self.rules={k:v for k,v in self.rules.items() if k in self.project_ids}
         if self.output == root or self.output.resolve().is_relative_to(root):
             raise ValueError('Output must be outside project input')
+        if self.resume_source and self.output.resolve().is_relative_to(Path(self.resume_source).resolve()):
+            raise ValueError('이어 수집 결과는 기존 결과 폴더 밖에 저장하세요.')
         if Path(str(self.output) + '.zip').exists():
             raise FileExistsError('Output ZIP exists')
         self.output.mkdir(parents=True, exist_ok=False)
         from . import projectcopy
-        for old in projectcopy.leftovers(self.output.parent):
-            # Copies an interrupted earlier run could not delete.
-            problem = projectcopy.remove(old)
-            self.progress(problem or '이전 실행에서 남은 임시 사본을 지웠습니다: ' + str(old))
+        if not self.resume_source:
+            for old in projectcopy.leftovers(self.output.parent):
+                # Copies an interrupted earlier run could not delete.
+                problem = projectcopy.remove(old)
+                self.progress(problem or '이전 실행에서 남은 임시 사본을 지웠습니다: ' + str(old))
         # Only what people open stays at the top of the result; evidence and records go one level down.
         from .resultdir import RECORDS
         data = self.output / RECORDS
@@ -1013,9 +1046,13 @@ class Runner:
         report = {'schema': 'topolog-batch-v2', 'started_at': now(), 'projects': entries, 'records_dir': RECORDS,
                   'runtime': runtime.metadata(),
                   'performance':{'console_workers':self.console_workers,'project_workers':1},
-                  'report_options':{'detail_scope':self.detail_scope,'annotate':bool(self.capture and self.annotate)},
+                  'report_options':{'detail_scope':self.detail_scope,'annotate':bool(self.capture and self.annotate),
+                                    'capture':bool(self.capture)},
                   'selection': {'project_ids':sorted(self.project_ids) if self.project_ids is not None else None, 'retry_source':str(self.retry_source) if self.retry_source else None, 'mode':'fresh_project_collection'},
                   'unmatched_rule_projects': sorted(set(self.rules) - {x.get('project_id') for x in entries})}
+        if self.resume_source:
+            report['selection'].update(mode='resumed_project_collection', resume_source=str(self.resume_source))
+
         def advance(index,phase,label,task=None):
             self.progress_state({'fraction':.95*(index+phase)/max(1,len(entries)),'stage':label,'project_index':index+1,'project_total':len(entries),
                                  'project_name':entries[index].get('name',''),'project_id':entries[index].get('project_id'),'task':task or label})
@@ -1025,6 +1062,7 @@ class Runner:
         for entry in entries:
             if entry['status'] != 'excluded':
                 entry['folder'] = folder_name(entry.get('name') or Path(entry['file']).stem, project_names, 'project')
+        save(data / 'summary.json', report)
         try:
             for project_index,entry in enumerate(entries):
                 if entry['status'] == 'excluded':
@@ -1049,9 +1087,7 @@ class Runner:
                         raise ValueError('Project changed after discovery')
                     source = json.loads(content.decode('utf-8-sig'))
                     save(folder / 'source-project.json', source)
-                    required = {n.get('compute_id') or 'local' for n in source.get('topology', {}).get('nodes', [])}
-                    if required:
-                        wait_computes(self.api, required, self.compute_timeout, self.cancel, self.progress)
+                    self._wait_project_computes(source)
                     registered = self.api.call('/v2/projects')
                     real_id = entry.get('source_project_id') or pid
                     before = next((p for p in registered if p['project_id'] == real_id), None)
@@ -1227,7 +1263,7 @@ class Runner:
                     if capture_job:
                         entry['topology_images']['native']=self._finish_capture(capture_job)
                         self.progress('토폴로지 사진: 저장 완료' if entry['topology_images']['native']['status']=='captured' else '실제 토폴로지 사진을 저장하지 못했습니다. 보고서에서 원인을 확인하세요.')
-                    else:entry['topology_images']['native']={'status':'unavailable','reason':'실제 GNS3 캡처를 사용하지 않은 실행입니다.'}
+                    else:entry['topology_images']['native']={'status':'unavailable','reason':'실제 GNS3 캡처를 사용하지 않은 실행입니다.','retryable':False}
                     mark('topology_images')
                     entry['topology_links'] = topology['links']
                     from . import features
@@ -1348,33 +1384,62 @@ class Runner:
 
 def failed_pictures(report):
     """Projects of a finished run whose GNS3 picture was not saved and could be taken again."""
-    return [p for p in report.get('projects', []) if p.get('status') in ('completed', 'cleanup_failed') and p.get('nodes')
-            and p.get('folder') and ((p.get('topology_images') or {}).get('native') or {}).get('status') == 'unavailable'
-            and ((p.get('topology_images') or {}).get('native') or {}).get('retryable', True)]
+    targets = []
+    for project in report.get('projects', []):
+        native = (project.get('topology_images') or {}).get('native') or {}
+        if (project.get('status') in ('completed', 'cleanup_failed') and project.get('nodes')
+                and project.get('project_id') and native.get('status') == 'unavailable'
+                and native.get('retryable', True)
+                and '캡처를 사용하지 않은' not in (native.get('reason') or '')):
+            targets.append(project)
+    return targets
+
+
+def load_picture_retry_result(folder):
+    from .resultdir import read_summary
+    folder, report = read_summary(folder)
+    if not report.get('finished_at'):
+        raise ValueError('완료 기록이 있는 TopoLog 결과 폴더를 선택하세요.')
+    if report.get('sharing'):
+        raise ValueError('공개 검토용 사본에는 사진을 추가할 수 없습니다. 원본 결과 폴더를 선택하세요.')
+    return folder, report
 
 
 def retake_pictures(api, output, root, progress=None, cancel=None, progress_state=None):
-    """Save again the GNS3 pictures a finished run could not save, then rebuild that run's reports and ZIP.
-
-    Only the pictures change; the collected configurations and outputs stay as they were.
-    """
-    from .resultdir import records, top
+    """Retry missing native pictures and refresh the existing result without collecting consoles."""
+    from .resultdir import project_dir, records
     from .presentation import refresh_report
-    output = top(Path(output))
+    from .security import validate_report_paths
+    output, report = load_picture_retry_result(output)
+    targets = failed_pictures(report)
+    if not targets:
+        return report
     data = records(output)
-    report = json.loads((data / 'summary.json').read_text(encoding='utf-8'))
+    if (report.get('records_dir') or '') != (data.name if data != output else ''):
+        raise ValueError('결과의 수집 기록 폴더가 저장 기록과 일치하지 않습니다.')
+    validate_report_paths(report, output)
+    root = Path(root).resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError('GNS3 원본 프로젝트 폴더를 선택하세요.')
     runner = Runner(api, output, capture=True, cancel=cancel, progress=progress, progress_state=progress_state)
     runner.retry_when = 'on_request_after_run'
-    root, _ = discover(root)
+    copies = [entry.get('gns3_copy') for entry in targets]
     try:
-        runner._retry_pictures(root, report.get('projects', []), data, report)
+        runner._retry_pictures(root, targets, data, report, saved=True)
     finally:
-        runner._remove_copies(report.get('projects', []), report)
-        try:
-            from . import annotate
-            annotate.build_all(output, report['projects'], annotate.load_titles(output))
-        except Exception as exc:
-            report['annotation_error'] = error_detail(exc)
+        new_copies = [entry for entry, previous in zip(targets, copies) if entry.get('gns3_copy') is not previous]
+        if new_copies:
+            runner._remove_copies(new_copies, report)
+        captured = [entry for entry in targets if entry['topology_images']['native']['status'] == 'captured']
+        if captured and (report.get('report_options') or {}).get('annotate', True):
+            try:
+                from . import annotate
+                annotate.build_all(output, captured, annotate.load_titles(output))
+            except Exception as exc:
+                report['annotation_error'] = error_detail(exc)
+        for entry in targets:
+            if entry in new_copies or entry in captured:
+                save(data / project_dir(entry) / 'result.json', entry)
         save(data / 'summary.json', report)
         refresh_report(output)
     return report

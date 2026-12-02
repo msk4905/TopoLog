@@ -19,6 +19,7 @@ import webbrowser
 from . import settings
 from . import resources
 from .cli import connect, new_output
+from .naming import COMPARISON_KIND
 from .engine import Runner, discover, load_rules
 from .server_config import prepare as prepare_server
 from .criteria import reassess
@@ -713,9 +714,9 @@ def launch(run_loop=True):
     pick_all.pack(side='right', padx=(0, 8))
     controls.extend([pick_all, pick_none])
 
-    def go(step):
+    def go(step, *, check_projects=True):
         step = max(0, min(len(STEPS) - 1, step))
-        if step > state['step'] and state['step'] == 0:
+        if check_projects and step > state['step'] and state['step'] == 0:
             # The folder scan runs on this thread; clicks queued meanwhile must not skip a page.
             forward.state(['disabled'])
             try:
@@ -782,14 +783,15 @@ def launch(run_loop=True):
                     append('제외: {} · {}'.format(item['file'], item.get('reason', '')))
         return root, destination
 
-    def check_duplicates(root):
+    def check_duplicates(root, entries=None):
         """Tell before the run which projects share a GNS3 ID and will be collected through a temporary copy."""
-        found = settings.duplicate_projects(root, state['entries'])
-        inside = [e for e in state['entries'] if e.get('status') == 'pending' and e.get('source_project_id')]
+        entries = state['entries'] if entries is None else entries
+        found = settings.duplicate_projects(root, entries)
+        inside = [e for e in entries if e.get('status') == 'pending' and e.get('source_project_id')]
         state['duplicates'] = found + [{'file': e['file'], 'project_id': e['project_id']} for e in inside]
         if not state['duplicates']:
             return True
-        label = {e['file']: e.get('name') or Path(e['file']).stem for e in state['entries']}
+        label = {e['file']: e.get('name') or Path(e['file']).stem for e in entries}
         names = ', '.join(label.get(item['file'], item['file']) for item in state['duplicates'][:6]) + (' 외' if len(state['duplicates']) > 6 else '')
         ok = messagebox.askokcancel('같은 GNS3 ID를 쓰는 프로젝트', (
             '프로젝트 {}개가 다른 프로젝트와 같은 GNS3 프로젝트 ID를 씁니다(폴더를 복사해 만든 프로젝트는 구성을 바꿔도 ID가 같습니다): {}\n\n'
@@ -890,7 +892,7 @@ def launch(run_loop=True):
                 messagebox.showerror('기대값 편집', str(exc), parent=window)
 
 
-    def start_worker(operation, label, pausable=True):
+    def start_worker(operation, label, pausable=True, result_kind='done'):
         state.update(running=True, has_run=True, pausable=pausable)
         tracker.reset(label)
         percent.set(0)
@@ -915,15 +917,44 @@ def launch(run_loop=True):
 
         def worker():
             try:
-                folder, result = operation()
-                events.put(('done', (folder, result, result.get('cancelled', False))))
+                value = operation()
+                if result_kind == 'comparison':
+                    events.put((result_kind, value))
+                else:
+                    folder, result = value
+                    events.put(('done', (folder, result, result.get('cancelled', False))))
             except InterruptedError:
                 events.put(('cancelled', None))
             except Exception as exc:
                 events.put(('error', '{}: {}'.format(type(exc).__name__, exc)))
         threading.Thread(target=worker, daemon=True).start()
 
-    def run():
+    def compare_saved():
+        from .comparison import compare
+        before = filedialog.askdirectory(parent=window, title='변경 전 TopoLog 수집 결과', initialdir=output.get(), mustexist=True)
+        if not before:
+            return
+        after = filedialog.askdirectory(parent=window, title='변경 후 TopoLog 수집 결과', initialdir=output.get(), mustexist=True)
+        if not after:
+            return
+        try:
+            destination = Path(output.get()).expanduser().resolve()
+            if not output.get().strip() or resources.is_inside_bundle(destination):
+                raise ValueError('결과 저장 폴더를 TopoLog 프로그램 폴더 밖으로 지정하세요.')
+            folder = new_output(destination, COMPARISON_KIND)
+        except (OSError, ValueError) as exc:
+            messagebox.showerror('수집 결과 비교', str(exc), parent=window)
+            return
+        go(len(STEPS) - 1, check_projects=False)
+        start_worker(lambda: compare(before, after, folder, cancel=cancellation),
+                     '저장된 두 수집 결과를 비교합니다.', pausable=False, result_kind='comparison')
+
+    def resume_saved():
+        folder = filedialog.askdirectory(parent=window, title='중단된 TopoLog 수집 결과', initialdir=output.get(), mustexist=True)
+        if folder:
+            run(resume_from=folder)
+
+    def run(resume_from=None):
         try:
             runtime.ensure_current()
         except ValueError as exc:
@@ -932,29 +963,60 @@ def launch(run_loop=True):
         selected = scan()
         if not selected:
             return
-        try:
-            configured = load_rules(rules.get() or None)
-            root, destination = selected
-            settings.save(root, destination, capture_screenshot=capture.get(), allow_enable=allow_enable.get(),
-                          detail_scope=detail_scope.get())
-        except Exception as exc:
-            messagebox.showerror('기대값 확인', str(exc), parent=window)
-            return
-        from .selection import select
-        try:
-            select(state['entries'], state['selected'])
-        except ValueError as exc:
-            messagebox.showerror('프로젝트 선택', str(exc), parent=window)
-            return
+        root, destination = selected
+        resume_source = None
         ids = None if state['selected'] is None else set(state['selected'])
-        retry_source = state['retry_source']
-        folder = new_output(destination)
+        rules_path = rules.get() or None
         enable, shoot, scope = allow_enable.get(), capture.get(), detail_scope.get()
+        annotate = True
+        from .selection import resume_plan, select
+        try:
+            if resume_from:
+                from .resultdir import records
+                from .security import safe_path
+                resume_source, previous, ids = resume_plan(resume_from, state['entries'])
+                if destination.resolve().is_relative_to(resume_source.resolve()):
+                    raise ValueError('이어 수집 결과는 기존 결과 폴더 밖에 저장하세요.')
+                saved_rules = safe_path(records(resume_source), 'criteria-used.json')
+                if saved_rules.is_file():
+                    rules_path = saved_rules
+                options = previous.get('report_options') or {}
+                shoot = options.get('capture', shoot)
+                scope = options.get('detail_scope') or scope
+                annotate = options.get('annotate', annotate)
+            select(state['entries'], ids)
+            configured = load_rules(rules_path)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            messagebox.showerror('중단된 수집 이어하기' if resume_from else '수집 설정 확인', str(exc), parent=window)
+            return
+        if resume_source:
+            note = '남은 프로젝트 {}개를 수집해 새 결과 폴더에 저장합니다.\n프로젝트 폴더: {}\n기존 결과: {}'.format(len(ids), root, resume_source)
+            if not previous.get('finished_at'):
+                note += '\n\n이전 실행이 종료 기록을 남기지 않았습니다. 실행 중인 장비가 있으면 GNS3에서 상태를 확인하세요.'
+            if not messagebox.askyesno('중단된 수집 이어하기', note, parent=window):
+                return
+            if not check_duplicates(root, select(state['entries'], ids)):
+                return
+            capture.set(shoot)
+            detail_scope.set(scope)
+            set_picked(ids)
+            go(len(STEPS) - 1, check_projects=False)
+        try:
+            settings.save(root, destination, capture_screenshot=shoot, allow_enable=enable, detail_scope=scope)
+        except OSError as exc:
+            messagebox.showerror('수집 설정 저장', str(exc), parent=window)
+            return
+        retry_source = None if resume_source else state['retry_source']
+        folder = new_output(destination, '이어하기') if resume_source else new_output(destination)
         state['run_root'] = root
         password = (default_password.get() or None) if enable else None
 
         def collect():
             _, found = discover(root)
+            if resume_source:
+                _, _, remaining = resume_plan(resume_source, found)
+                if remaining != ids:
+                    raise ValueError('이어 수집할 목록이 변경되었습니다. 결과 폴더를 다시 선택하세요.')
             found = select(found, ids)
             # GNS3 and its linked VM start automatically; this is not optional.
             preflight.prepare(API, True, progress=notify, cancel=cancellation, needs_vm=preflight.projects_need_vm(root, found))
@@ -969,9 +1031,10 @@ def launch(run_loop=True):
             result = Runner(api, folder, configured, cancel=cancellation, progress=notify, enable=enable, enable_password=password,
                             password_provider=request_password, capture=shoot, project_ids=ids, retry_source=retry_source,
                             progress_state=lambda event: events.put(('progress', event)), detail_scope=scope, pause=gate,
-                            annotate=True).run(root)
+                            annotate=annotate, resume_source=resume_source).run(root)
             return folder, result
-        start_worker(collect, '수집 중입니다. 중지하면 장비 상태를 복구하고 그때까지의 결과를 보존합니다.')
+        label = '남은 프로젝트를 수집합니다.' if resume_source else '수집 중입니다. 중지하면 장비 상태를 복구하고 그때까지의 결과를 보존합니다.'
+        start_worker(collect, label)
         fill_tree()
 
     def reassess_saved():
@@ -1053,14 +1116,48 @@ def launch(run_loop=True):
         root = state.get('run_root') or projects.get()
         if not folder or state['running']:
             return
+        start_retake(folder, root)
+
+    def retake_saved():
+        from .engine import failed_pictures, load_picture_retry_result
+        title = '이전 결과의 사진 다시 저장'
+        selected = filedialog.askdirectory(parent=window, title='사진을 다시 저장할 TopoLog 결과 폴더',
+                                            initialdir=output.get(), mustexist=True)
+        if not selected:
+            return
+        try:
+            folder, report = load_picture_retry_result(selected)
+            missing = failed_pictures(report)
+        except (OSError, ValueError, AttributeError, TypeError) as exc:
+            messagebox.showerror(title, str(exc), parent=window)
+            return
+        if not missing:
+            messagebox.showinfo(title, '이 결과에는 다시 저장할 GNS3 사진이 없습니다.', parent=window)
+            return
+        root = filedialog.askdirectory(parent=window, title='수집 당시 GNS3 원본 프로젝트 폴더',
+                                        initialdir=projects.get(), mustexist=True)
+        if not root:
+            return
+        if not messagebox.askyesno(title, '{}\n\n누락된 사진 {}개를 다시 저장합니다. 일치하는 원본 프로젝트를 열어 '
+                                  '필요한 장비를 잠시 시작하고, 선택한 결과의 사진·보고서·ZIP을 갱신합니다.\n'
+                                  '원본 프로젝트 폴더: {}'.format(folder, len(missing), root), parent=window):
+            return
+        go(len(STEPS) - 1, check_projects=False)
+        start_retake(folder, root, saved=True)
+
+    def start_retake(folder, root, *, saved=False):
         from .engine import retake_pictures
 
         def operation():
-            preflight.prepare(API, True, progress=notify, cancel=cancellation, needs_vm=False)
+            # Photo retries check compute readiness separately for each target project.
+            preflight.prepare(API, True, progress=notify, cancel=cancellation, needs_vm=None)
             api = connect(progress=notify, cancel=cancellation)
-            return folder, retake_pictures(api, folder, root, progress=notify, cancel=cancellation,
-                                           progress_state=lambda event: events.put(('progress', event)))
-        state['retaking'] = True
+            result = retake_pictures(api, folder, root, progress=notify, cancel=cancellation,
+                                     progress_state=lambda event: events.put(('progress', event)))
+            # The collection may have been cancelled long before this photo-only operation.
+            return folder, {**result, 'cancelled': False}
+        state['retaking'] = root
+        state['retaking_saved'] = saved
         retake_button.configure(state='disabled')
         start_worker(operation, 'GNS3 사진을 다시 저장합니다. 저장 창이 닫힐 때까지 GNS3 창을 조작하지 마세요.', pausable=False)
 
@@ -1069,8 +1166,14 @@ def launch(run_loop=True):
                              '장비별 자동 확인 항목을 끄거나 값을 바꾸고 새 항목을 추가합니다. 저장하면 다음 수집부터 적용됩니다.'),
                             ('scan', '프로젝트 다시 확인', scan,
                              '프로젝트 폴더를 다시 읽어 수집할 프로젝트 목록을 새로 만듭니다.')]),
-             ('기존 결과', [('reassess', '기존 결과 다시 정리', reassess_saved,
+             ('기존 결과', [('compare', '두 수집 결과 비교', compare_saved,
+                             '저장된 두 결과에서 장비·링크·설정·검증의 변경점과 원본 근거를 확인합니다.'),
+                            ('resume', '중단된 수집 이어하기', resume_saved,
+                             '원본 폴더를 기준으로 남은 프로젝트만 수집해 새 결과를 만듭니다.'),
+                            ('reassess', '기존 결과 다시 정리', reassess_saved,
                              '이미 수집한 결과 폴더를 지금 기대값으로 다시 판정합니다. 장비 명령은 실행하지 않습니다.'),
+                            ('retake_saved', '이전 결과의 사진 다시 저장', retake_saved,
+                             '완료된 결과 폴더와 원본 프로젝트 폴더를 선택해 빠진 GNS3 사진을 저장합니다.'),
                             ('regenerate', '보고서 다시 만들기', regenerate,
                              '수집한 결과 폴더로 보고서만 다시 만듭니다. 판정은 바꾸지 않습니다.'),
                             ('share', '공개 검토용 사본 만들기', share,
@@ -1218,7 +1321,7 @@ def launch(run_loop=True):
         if 'project_index' in value and value['project_index'] != activity.get('project'):
             activity.clear()                     # devices of the previous project are no longer being worked on
             activity['project'] = value['project_index']
-        row = project_row(value)
+        row = None if state.get('retaking_saved') else project_row(value)
         if row and 'project_done' in value:
             label = STATUS_LABELS.get(value.get('project_status'), value.get('project_status') or '')
             photo = PHOTO_LABELS.get(value.get('photo'), '—') if capture.get() else '사용 안 함'
@@ -1239,7 +1342,7 @@ def launch(run_loop=True):
         return sum(1 for p in result.get('projects', []) if ((p.get('topology_images') or {}).get('annotated') or {}).get('status') == 'generated')
 
     def finish(kind, value):
-        tracker.finish(kind == 'done' and not value[2])
+        tracker.finish(kind == 'comparison' or (kind == 'done' and not value[2]))
         state['running'] = False
         gate.resume()
         for widget in controls:
@@ -1252,15 +1355,31 @@ def launch(run_loop=True):
         pause_button.configure(state='disabled', text='일시중지')
         back.configure(state='normal')
         notice_text.set('')
-        if kind == 'done':
+        retaking_root = state.pop('retaking', None)
+        saved_retake = state.pop('retaking_saved', False)
+        if kind == 'comparison':
+            status.set('비교 보고서를 저장했습니다.')
+            outcome_text.set(str(value))
+            append('수집 결과 비교 보고서: ' + str(value))
+            try:
+                open_report(value)
+            except (OSError, webbrowser.Error):
+                status.set('비교 보고서를 저장했습니다. 결과 경로에서 index.html을 여세요.')
+        elif kind == 'done':
             state['result'], result, cancelled = value
+            if retaking_root is not None:
+                state['run_root'] = retaking_root
             projects_done = [p for p in result.get('projects', []) if p.get('status') not in ('pending', 'not_run', 'excluded')]
             errors = sum(1 for p in projects_done if p.get('status') in ('error', 'cleanup_failed'))
             photos = [(p.get('topology_images') or {}).get('native', {}).get('status') for p in projects_done]
             text = '처리한 프로젝트 {}개'.format(len(projects_done))
             if errors:
                 text += ' · 오류·정리 오류 {}개(보고서에 원인 기록)'.format(errors)
-            if capture.get() and photos:
+            if retaking_root is not None:
+                retry = result.get('photo_retry', {})
+                captured = retry.get('captured', 0)
+                text = 'GNS3 사진 다시 저장 {}개 · 저장 못 함 {}개'.format(captured, retry.get('projects', 0) - captured)
+            elif capture.get() and photos:
                 text += ' · GNS3 사진 저장 {}개, 저장 못 함 {}개'.format(photos.count('captured'), len(photos) - photos.count('captured'))
                 marked = sum(1 for p in projects_done if ((p.get('topology_images') or {}).get('annotated') or {}).get('status') == 'generated')
                 if marked:
@@ -1270,12 +1389,16 @@ def launch(run_loop=True):
             append('결과: {} · {}'.format(state['result'], text))
             for p in result.get('projects', []):
                 pid = p.get('project_id')
-                if pid and tree.exists(pid):
-                    photo = PHOTO_LABELS.get((p.get('topology_images') or {}).get('native', {}).get('status'), '—') if capture.get() else '사용 안 함'
+                if not saved_retake and pid and tree.exists(pid):
+                    photo = PHOTO_LABELS.get((p.get('topology_images') or {}).get('native', {}).get('status'), '—') if capture.get() or retaking_root is not None else '사용 안 함'
                     tree.item(pid, values=(STATUS_LABELS.get(p.get('status'), p.get('status', '')), photo))
         elif kind == 'cancelled':
-            status.set('프로젝트를 시작하기 전에 중지했습니다.')
-            append('시작 전에 중지')
+            if retaking_root is not None:
+                status.set('사진 재저장을 중지했습니다. 완료한 사진은 결과 폴더에 남아 있습니다.')
+                append('사진 재저장 중지')
+            else:
+                status.set('작업을 중지했습니다.')
+                append('작업 중지')
         else:
             status.set('실행 오류 · 상세 기록에서 원인을 확인하세요.')
             append('실행 오류: ' + str(value))
@@ -1288,13 +1411,14 @@ def launch(run_loop=True):
         for pid in selectable():
             if tree.exists(pid):
                 tree.item(pid, image=window._topolog_check_images[1 if picked(pid) else 0])
+        if kind == 'comparison':
+            return
         from .engine import failed_pictures
         missing = failed_pictures(value[1]) if kind == 'done' else []
         retake_button.configure(state='normal' if missing and state['result'] else 'disabled')
-        retaken = state.pop('retaking', False)
-        if kind == 'done' and not value[2] and not state['closing'] and not retaken:
+        if kind == 'done' and not value[2] and not state['closing'] and retaking_root is None:
             messagebox.showinfo('수집 완료', '수집이 끝났습니다.\n\n' + outcome_text.get().split(' · 결과: ')[0], parent=window)
-        if kind == 'done' and not value[2] and not state['closing'] and missing and not retaken:
+        if kind == 'done' and not value[2] and not state['closing'] and missing and retaking_root is None:
             names = ', '.join(p.get('name', '') for p in missing[:8]) + (' 외' if len(missing) > 8 else '')
             if messagebox.askyesno('GNS3 사진 다시 저장', 'GNS3 사진 {}개를 저장하지 못했습니다: {}\n\n지금 다시 저장할까요? 해당 프로젝트를 다시 열고 '
                                    '이번 실행에서 켰던 장비를 잠시 켠 뒤 사진만 저장합니다. 수집한 설정과 출력은 바뀌지 않습니다.\n\n'
@@ -1302,8 +1426,8 @@ def launch(run_loop=True):
                 retake()
                 return
         if kind == 'done' and not value[2] and not state['closing']:
-            # Titles are chosen after the pictures exist: open the title editor first, the report after it closes.
-            if marked_count(value[1]) and edit_titles(after=lambda: state['closing'] or open_result()):
+            # Titles are chosen after the pictures exist; older results retain their title choices.
+            if not saved_retake and marked_count(value[1]) and edit_titles(after=lambda: state['closing'] or open_result()):
                 append('사진 제목 정리 창을 열었습니다. 닫으면 보고서가 열립니다.')
             else:
                 open_result()
